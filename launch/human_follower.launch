@@ -1,0 +1,31 @@
+<launch>
+
+  <!-- ================= ENVIRONMENT ================= -->
+  <env name="TURTLEBOT_MODEL" value="kobuki"/>
+
+  <!-- ================= PERSON TRACKER ================= -->
+  <node
+    pkg="human_follower"
+    type="person_tracker.py"
+    name="person_tracker"
+    output="screen"
+  />
+
+  <!-- ================= GESTURE CONTROL (TASK D) ================= -->
+  <node
+    pkg="human_follower"
+    type="gesture_controller.py"
+    name="gesture_control"
+    output="screen"
+  />
+
+  <!-- ================= PERSON FOLLOWER (TASK B + C) ================= -->
+  <node
+    pkg="human_follower"
+    type="person_follower.py"
+    name="person_follower"
+    output="screen"
+  />
+
+</launch>
+
