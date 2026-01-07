@@ -1,8 +1,9 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python3 
 # -*- coding: utf-8 -*-
 
 import rospy
 import numpy as np
+from collections import deque
 from geometry_msgs.msg import Twist
 from sensor_msgs.msg import Image
 from std_msgs.msg import Int32, Bool, String
@@ -35,7 +36,6 @@ def depth_zones(depth_img):
             continue
 
         # Use 10th percentile for better obstacle detection
-        # (5th percentile can be too noisy)
         d = float(np.percentile(roi, 10))
         
         # Convert from mm to m if needed
@@ -56,11 +56,11 @@ class PersonFollower:
 
     def __init__(self):
         rospy.init_node("person_follower")
-        rospy.loginfo("[PersonFollower] Started with improved obstacle avoidance")
+        rospy.loginfo("[PersonFollower] Started with smooth motion control")
 
         # ================= PARAMETERS =================
         self.target_dist = 1.5
-        self.deadband = 0.12
+        self.deadband = 0.15  # Increased for less sensitivity
 
         self.image_width = 640
         self.image_center = self.image_width // 2
@@ -71,23 +71,29 @@ class PersonFollower:
         self.max_lin = 0.28
         self.max_rev = 0.10
 
-        self.dist_scale = 1.4
+        self.dist_scale = 1.6
         self.min_lin = 0.04
 
         # ---- IMPROVED OBSTACLE THRESHOLDS ----
-        self.obstacle_critical = 0.35   # STOP immediately
-        self.obstacle_close = 0.50      # Start avoiding
-        self.obstacle_warn = 0.80       # Start slowing down
-        self.obstacle_clear = 0.90      # Safe to resume (hysteresis)
+        self.obstacle_critical = 0.35
+        self.obstacle_close = 0.50
+        self.obstacle_warn = 0.80
+        self.obstacle_clear = 0.90
 
-        self.timeout_s = 1.0
-        self.target_hold = 0.5
+        # ---- SMOOTHING & CONTINUITY ----
+        self.alpha_lin = 0.80  # Increased for smoother linear motion
+        self.alpha_ang = 0.70  # Increased for smoother turning
+        self.max_lin_acc = 0.040  # Slightly higher for responsiveness
+        self.max_ang_acc = 0.10
 
-        # ---- smoothing ----
-        self.alpha_lin = 0.75
-        self.alpha_ang = 0.65
-        self.max_lin_acc = 0.035
-        self.max_ang_acc = 0.08
+        # NEW: Temporal filtering for distance measurements
+        self.dist_history = deque(maxlen=5)  # Keep last 5 distance measurements
+        self.last_valid_dist = None
+        self.dist_timeout = 0.8  # Hold last valid distance for 0.8s
+
+        # NEW: Target hold with gradual deceleration
+        self.target_hold = 1.0  # Increased from 0.5s
+        self.decel_time = 0.3   # Start decelerating after this time
 
         # ================= STATE =================
         self.person_x = None
@@ -97,11 +103,13 @@ class PersonFollower:
         self.depth_img = None
         self.follow_enabled = False
         
-        # IMPROVED: Three-level obstacle state
-        self.obstacle_state = "CLEAR"  # CLEAR, WARNING, AVOIDING, CRITICAL
+        self.obstacle_state = "CLEAR"
 
         self.prev_lin = 0.0
         self.prev_ang = 0.0
+
+        # NEW: Track when we last had valid depth
+        self.last_valid_depth_time = rospy.Time(0)
 
         self.bridge = CvBridge()
 
@@ -123,6 +131,10 @@ class PersonFollower:
     # =====================================================
     def cb_follow(self, msg):
         self.follow_enabled = msg.data
+        if not msg.data:
+            # Clear history when stopping
+            self.dist_history.clear()
+            self.last_valid_dist = None
 
     def cb_person(self, msg):
         if msg.data >= 0:
@@ -146,12 +158,39 @@ class PersonFollower:
         return prev + np.clip(new - prev, -max_delta, max_delta)
 
     # =====================================================
+    def get_filtered_distance(self, roi):
+        """
+        Extract and filter distance measurement with temporal smoothing
+        Returns: distance in meters, or None if invalid
+        """
+        roi = roi[np.isfinite(roi)]
+        roi = roi[roi > 0]
+
+        # More lenient threshold - allow smaller ROIs
+        if roi.size < 15:  # Reduced from 30
+            return None
+
+        dist = float(np.median(roi)) / 1000.0
+        
+        # Sanity check
+        if not (0.2 < dist < 5.0):  # Valid person tracking range
+            return None
+
+        # Add to history
+        self.dist_history.append(dist)
+        
+        # Return median of recent measurements for smoothing
+        if len(self.dist_history) >= 3:
+            return float(np.median(list(self.dist_history)))
+        else:
+            return dist
+
+    # =====================================================
     def evaluate_obstacle_state(self, left, center, right):
         """
         Determine obstacle state with hysteresis
         Returns: (state, min_dist, best_direction)
         """
-        # Find minimum distance across all zones
         valid_dists = [d for d in [left, center, right] if d is not None]
         
         if not valid_dists:
@@ -172,7 +211,6 @@ class PersonFollower:
             # Hysteresis zone: maintain current state
             new_state = self.obstacle_state
         
-        # Determine best escape direction
         best_dir = self.choose_escape_direction(left, center, right)
         
         return new_state, min_dist, best_dir
@@ -183,32 +221,25 @@ class PersonFollower:
         Choose the best direction to turn for obstacle avoidance
         Returns: angular velocity command (positive = turn left)
         """
-        # Default: turn right
         turn_speed = 0.5
         
-        # If center is blocked but sides are clear, turn toward clearer side
         if center is not None and center < self.obstacle_close:
             left_val = left if left is not None else 0.0
             right_val = right if right is not None else 0.0
             
-            # Turn toward the more open side
-            if left_val > right_val + 0.2:  # Left is significantly clearer
-                return turn_speed  # Turn left (positive)
-            elif right_val > left_val + 0.2:  # Right is significantly clearer
-                return -turn_speed  # Turn right (negative)
+            if left_val > right_val + 0.2:
+                return turn_speed
+            elif right_val > left_val + 0.2:
+                return -turn_speed
             else:
-                # Both sides similar, turn toward the further one
                 return turn_speed if left_val >= right_val else -turn_speed
         
-        # If left is blocked, turn right
         if left is not None and left < self.obstacle_close:
             return -turn_speed
         
-        # If right is blocked, turn left
         if right is not None and right < self.obstacle_close:
             return turn_speed
         
-        # Default: turn right
         return -turn_speed
 
     # =====================================================
@@ -218,27 +249,78 @@ class PersonFollower:
         Returns: (lin_cmd, ang_cmd, reason)
         """
         if state == "CRITICAL":
-            # STOP or reverse immediately
-            lin_cmd = -0.08  # Slight reverse
+            lin_cmd = -0.08
             ang_cmd = best_dir
             reason = f"CRITICAL obstacle at {min_dist:.2f}m - REVERSING"
             
         elif state == "AVOIDING":
-            # Turn in place or creep slowly
-            lin_cmd = 0.0  # Stop forward motion
+            lin_cmd = 0.0
             ang_cmd = best_dir
             reason = f"AVOIDING obstacle at {min_dist:.2f}m"
             
         elif state == "WARNING":
-            # Slow down significantly but continue
-            lin_cmd = 0.08  # Slow creep
-            ang_cmd = best_dir * 0.5  # Gentle turn
+            lin_cmd = 0.08
+            ang_cmd = best_dir * 0.5
             reason = f"WARNING obstacle at {min_dist:.2f}m - SLOWING"
             
         else:  # CLEAR
-            return None, None, None  # Normal following
+            return None, None, None
         
         return lin_cmd, ang_cmd, reason
+
+    # =====================================================
+    def compute_following_commands(self, dist, person_x, min_dist):
+        """
+        Compute linear and angular velocity commands for following
+        Returns: (lin_cmd, ang_cmd)
+        """
+        err = dist - self.target_dist
+
+        # ---------- angular ----------
+        u = (person_x - self.image_center) / self.image_center
+        ang_cmd = np.clip(-self.k_ang * u, -self.max_ang, self.max_ang)
+
+        # ---------- dynamic linear ----------
+        if abs(err) < self.deadband:
+            lin_cmd = 0.0
+        else:
+            lin_cmd = self.max_lin * np.tanh(self.dist_scale * err)
+            if lin_cmd > 0:
+                lin_cmd = max(lin_cmd, self.min_lin)
+
+        lin_cmd = np.clip(lin_cmd, -self.max_rev, self.max_lin)
+
+        # Apply speed reduction based on obstacle proximity
+        if min_dist is not None and min_dist < self.obstacle_warn:
+            speed_factor = (min_dist - self.obstacle_close) / (self.obstacle_warn - self.obstacle_close)
+            speed_factor = np.clip(speed_factor, 0.0, 1.0)
+            lin_cmd *= speed_factor
+
+        return lin_cmd, ang_cmd
+
+    # =====================================================
+    def publish_velocity(self, lin, ang):
+        """Apply smoothing and publish velocity command"""
+        # Smooth the commands
+        lin = self.limit_acc(
+            self.prev_lin,
+            self.lowpass(self.prev_lin, lin, self.alpha_lin),
+            self.max_lin_acc
+        )
+        ang = self.limit_acc(
+            self.prev_ang,
+            self.lowpass(self.prev_ang, ang, self.alpha_ang),
+            self.max_ang_acc
+        )
+
+        self.prev_lin, self.prev_ang = lin, ang
+
+        cmd = Twist()
+        cmd.linear.x = lin
+        cmd.angular.z = ang
+        self.cmd_pub.publish(cmd)
+
+        return lin, ang
 
     # =====================================================
     def spin(self):
@@ -247,34 +329,79 @@ class PersonFollower:
 
             # ---------- gesture gate ----------
             if not self.follow_enabled:
-                self.prev_lin *= 0.8
-                self.prev_ang *= 0.8
-                self.cmd_pub.publish(Twist())
+                # Gradual stop instead of immediate
+                if abs(self.prev_lin) > 0.01 or abs(self.prev_ang) > 0.01:
+                    self.publish_velocity(0.0, 0.0)
+                else:
+                    self.cmd_pub.publish(Twist())
                 self.reason_pub.publish(String("STOP: waiting for START"))
                 self.rate.sleep()
                 continue
 
-            # ---------- target hold ----------
+            # ---------- target hold with gradual deceleration ----------
             if self.person_x is None:
-                if (now - self.last_seen).to_sec() < self.target_hold:
+                time_lost = (now - self.last_seen).to_sec()
+                
+                if time_lost < self.target_hold:
+                    # Continue using last known position
                     self.person_x = self.last_valid_x
+                    
+                    # Start decelerating if person lost for a while
+                    if time_lost > self.decel_time:
+                        decel_factor = 1.0 - (time_lost - self.decel_time) / (self.target_hold - self.decel_time)
+                        decel_factor = max(0.0, decel_factor)
+                        
+                        # Gradually slow down
+                        lin_cmd = self.prev_lin * decel_factor
+                        ang_cmd = self.prev_ang * decel_factor
+                        self.publish_velocity(lin_cmd, ang_cmd)
+                        self.reason_pub.publish(String(f"COASTING: person lost {time_lost:.1f}s"))
+                        self.rate.sleep()
+                        continue
                 else:
-                    self.cmd_pub.publish(Twist())
+                    # Fully lost - gentle stop
+                    self.publish_velocity(0.0, 0.0)
                     self.reason_pub.publish(String("STOP: target lost"))
                     self.rate.sleep()
                     continue
 
-            # ---------- depth ----------
+            # ---------- depth availability check ----------
             if self.depth_img is None:
-                self.cmd_pub.publish(Twist())
-                self.reason_pub.publish(String("STOP: no depth"))
-                self.rate.sleep()
-                continue
+                # Use last valid distance if available and recent
+                if (self.last_valid_dist is not None and 
+                    (now - self.last_valid_depth_time).to_sec() < self.dist_timeout):
+                    dist = self.last_valid_dist
+                else:
+                    self.publish_velocity(0.0, 0.0)
+                    self.reason_pub.publish(String("STOP: no depth"))
+                    self.rate.sleep()
+                    continue
+            else:
+                # Try to get distance measurement
+                h, w = self.depth_img.shape
+                cx = int(np.clip(self.person_x, 40, w - 40))
+                roi = self.depth_img[h//2-20:h//2+20, cx-20:cx+20]
+                
+                dist = self.get_filtered_distance(roi)
+                
+                if dist is not None:
+                    self.last_valid_dist = dist
+                    self.last_valid_depth_time = now
+                else:
+                    # Use last valid if recent enough
+                    if (self.last_valid_dist is not None and
+                        (now - self.last_valid_depth_time).to_sec() < self.dist_timeout):
+                        dist = self.last_valid_dist
+                    else:
+                        # No valid depth - gentle slow down instead of hard stop
+                        self.publish_velocity(self.prev_lin * 0.7, self.prev_ang * 0.8)
+                        self.reason_pub.publish(String("COASTING: invalid depth ROI"))
+                        self.rate.sleep()
+                        continue
 
-            # ---------- IMPROVED OBSTACLE DETECTION ----------
+            # ---------- obstacle detection ----------
             left, center, right = depth_zones(self.depth_img)
             
-            # Update obstacle state
             new_state, min_dist, best_dir = self.evaluate_obstacle_state(
                 left, center, right
             )
@@ -287,90 +414,21 @@ class PersonFollower:
             
             if avoid_result[0] is not None:
                 lin_cmd, ang_cmd, reason = avoid_result
-                
-                # Apply smoothing
-                lin = self.limit_acc(
-                    self.prev_lin,
-                    self.lowpass(self.prev_lin, lin_cmd, self.alpha_lin),
-                    self.max_lin_acc
-                )
-                ang = self.limit_acc(
-                    self.prev_ang,
-                    self.lowpass(self.prev_ang, ang_cmd, self.alpha_ang),
-                    self.max_ang_acc
-                )
-
-                self.prev_lin, self.prev_ang = lin, ang
-
-                # FIXED: Publish the calculated velocities, not zeros
-                cmd = Twist()
-                cmd.linear.x = lin
-                cmd.angular.z = ang
-                self.cmd_pub.publish(cmd)
+                lin, ang = self.publish_velocity(lin_cmd, ang_cmd)
                 self.reason_pub.publish(String(reason))
                 self.rate.sleep()
                 continue
 
             # ---------- NORMAL FOLLOWING MODE ----------
-            # Get distance to person
-            h, w = self.depth_img.shape
-            cx = int(np.clip(self.person_x, 40, w - 40))
-            roi = self.depth_img[h//2-20:h//2+20, cx-20:cx+20]
-            roi = roi[np.isfinite(roi)]
-            roi = roi[roi > 0]
-
-            if roi.size < 30:
-                self.cmd_pub.publish(Twist())
-                self.reason_pub.publish(String("STOP: invalid depth ROI"))
-                self.rate.sleep()
-                continue
-
-            dist = float(np.median(roi)) / 1000.0
-            err = dist - self.target_dist
-
-            # ---------- angular ----------
-            u = (self.person_x - self.image_center) / self.image_center
-            ang_cmd = np.clip(-self.k_ang * u, -self.max_ang, self.max_ang)
-
-            # ---------- dynamic linear ----------
-            if abs(err) < self.deadband:
-                lin_cmd = 0.0
-            else:
-                lin_cmd = self.max_lin * np.tanh(self.dist_scale * err)
-                if lin_cmd > 0:
-                    lin_cmd = max(lin_cmd, self.min_lin)
-
-            lin_cmd = np.clip(lin_cmd, -self.max_rev, self.max_lin)
-
-            # Apply speed reduction based on obstacle proximity
-            if min_dist is not None and min_dist < self.obstacle_warn:
-                # Gradually reduce speed as obstacles get closer
-                speed_factor = (min_dist - self.obstacle_close) / (self.obstacle_warn - self.obstacle_close)
-                speed_factor = np.clip(speed_factor, 0.0, 1.0)
-                lin_cmd *= speed_factor
-
-            # ---------- smooth ----------
-            lin = self.limit_acc(
-                self.prev_lin,
-                self.lowpass(self.prev_lin, lin_cmd, self.alpha_lin),
-                self.max_lin_acc
+            lin_cmd, ang_cmd = self.compute_following_commands(
+                dist, self.person_x, min_dist
             )
-            ang = self.limit_acc(
-                self.prev_ang,
-                self.lowpass(self.prev_ang, ang_cmd, self.alpha_ang),
-                self.max_ang_acc
-            )
-
-            self.prev_lin, self.prev_ang = lin, ang
-
-            cmd = Twist()
-            cmd.linear.x = lin
-            cmd.angular.z = ang
-            self.cmd_pub.publish(cmd)
+            
+            lin, ang = self.publish_velocity(lin_cmd, ang_cmd)
 
             obs_info = f"L:{left:.2f} C:{center:.2f} R:{right:.2f}" if all(v is not None for v in [left, center, right]) else "N/A"
             self.reason_pub.publish(
-                String(f"FOLLOW dist={dist:.2f} err={err:+.2f} v=({lin:.2f},{ang:.2f}) obs=[{obs_info}]")
+                String(f"FOLLOW dist={dist:.2f} err={dist-self.target_dist:+.2f} v=({lin:.2f},{ang:.2f}) obs=[{obs_info}]")
             )
 
             self.rate.sleep()
