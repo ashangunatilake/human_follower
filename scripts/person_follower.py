@@ -56,11 +56,11 @@ class PersonFollower:
 
     def __init__(self):
         rospy.init_node("person_follower")
-        rospy.loginfo("[PersonFollower] Started with smooth motion control")
+        rospy.loginfo("[PersonFollower] Started with dynamic speed control")
 
         # ================= PARAMETERS =================
         self.target_dist = 1.5
-        self.deadband = 0.15  # Increased for less sensitivity
+        self.deadband = 0.15
 
         self.image_width = 640
         self.image_center = self.image_width // 2
@@ -68,9 +68,13 @@ class PersonFollower:
         self.k_ang = 1.2
         self.max_ang = 0.6
 
-        self.max_lin = 0.28
+        # ---- DYNAMIC SPEED PARAMETERS ----
+        self.max_lin_base = 0.28      # Base maximum speed (close range)
+        self.max_lin_far = 0.50       # Higher speed when far (NOTABLE increase)
+        self.speed_transition_near = 1.2   # Distance where speed starts increasing
+        self.speed_transition_far = 2.5    # Distance where max speed is reached
+        
         self.max_rev = 0.10
-
         self.dist_scale = 1.6
         self.min_lin = 0.04
 
@@ -81,19 +85,19 @@ class PersonFollower:
         self.obstacle_clear = 0.90
 
         # ---- SMOOTHING & CONTINUITY ----
-        self.alpha_lin = 0.80  # Increased for smoother linear motion
-        self.alpha_ang = 0.70  # Increased for smoother turning
-        self.max_lin_acc = 0.040  # Slightly higher for responsiveness
+        self.alpha_lin = 0.80
+        self.alpha_ang = 0.70
+        self.max_lin_acc = 0.040
         self.max_ang_acc = 0.10
 
         # NEW: Temporal filtering for distance measurements
-        self.dist_history = deque(maxlen=5)  # Keep last 5 distance measurements
+        self.dist_history = deque(maxlen=5)
         self.last_valid_dist = None
-        self.dist_timeout = 0.8  # Hold last valid distance for 0.8s
+        self.dist_timeout = 0.8
 
         # NEW: Target hold with gradual deceleration
-        self.target_hold = 1.0  # Increased from 0.5s
-        self.decel_time = 0.3   # Start decelerating after this time
+        self.target_hold = 1.0
+        self.decel_time = 0.3
 
         # ================= STATE =================
         self.person_x = None
@@ -158,6 +162,27 @@ class PersonFollower:
         return prev + np.clip(new - prev, -max_delta, max_delta)
 
     # =====================================================
+    def compute_dynamic_max_speed(self, dist):
+        """
+        Compute maximum linear speed based on distance to person
+        Far away = higher speed, close = lower speed
+        
+        Returns: max_lin for current distance
+        """
+        if dist <= self.speed_transition_near:
+            # Close range: use base speed
+            return self.max_lin_base
+        elif dist >= self.speed_transition_far:
+            # Far range: use maximum speed
+            return self.max_lin_far
+        else:
+            # Transition zone: smooth interpolation
+            # Linear interpolation between base and far speeds
+            ratio = (dist - self.speed_transition_near) / \
+                    (self.speed_transition_far - self.speed_transition_near)
+            return self.max_lin_base + ratio * (self.max_lin_far - self.max_lin_base)
+
+    # =====================================================
     def get_filtered_distance(self, roi):
         """
         Extract and filter distance measurement with temporal smoothing
@@ -167,13 +192,13 @@ class PersonFollower:
         roi = roi[roi > 0]
 
         # More lenient threshold - allow smaller ROIs
-        if roi.size < 15:  # Reduced from 30
+        if roi.size < 15:
             return None
 
         dist = float(np.median(roi)) / 1000.0
         
         # Sanity check
-        if not (0.2 < dist < 5.0):  # Valid person tracking range
+        if not (0.2 < dist < 5.0):
             return None
 
         # Add to history
@@ -272,6 +297,7 @@ class PersonFollower:
     def compute_following_commands(self, dist, person_x, min_dist):
         """
         Compute linear and angular velocity commands for following
+        WITH DYNAMIC SPEED SCALING based on distance
         Returns: (lin_cmd, ang_cmd)
         """
         err = dist - self.target_dist
@@ -280,15 +306,20 @@ class PersonFollower:
         u = (person_x - self.image_center) / self.image_center
         ang_cmd = np.clip(-self.k_ang * u, -self.max_ang, self.max_ang)
 
-        # ---------- dynamic linear ----------
+        # ---------- DYNAMIC LINEAR with distance-based max speed ----------
+        # Compute dynamic maximum speed based on current distance
+        dynamic_max_lin = self.compute_dynamic_max_speed(dist)
+        
         if abs(err) < self.deadband:
             lin_cmd = 0.0
         else:
-            lin_cmd = self.max_lin * np.tanh(self.dist_scale * err)
+            # Use dynamic max speed instead of fixed self.max_lin
+            lin_cmd = dynamic_max_lin * np.tanh(self.dist_scale * err)
             if lin_cmd > 0:
                 lin_cmd = max(lin_cmd, self.min_lin)
 
-        lin_cmd = np.clip(lin_cmd, -self.max_rev, self.max_lin)
+        # Clip with dynamic maximum
+        lin_cmd = np.clip(lin_cmd, -self.max_rev, dynamic_max_lin)
 
         # Apply speed reduction based on obstacle proximity
         if min_dist is not None and min_dist < self.obstacle_warn:
@@ -419,16 +450,19 @@ class PersonFollower:
                 self.rate.sleep()
                 continue
 
-            # ---------- NORMAL FOLLOWING MODE ----------
+            # ---------- NORMAL FOLLOWING MODE with DYNAMIC SPEED ----------
             lin_cmd, ang_cmd = self.compute_following_commands(
                 dist, self.person_x, min_dist
             )
             
             lin, ang = self.publish_velocity(lin_cmd, ang_cmd)
 
+            # Compute current max speed for display
+            current_max = self.compute_dynamic_max_speed(dist)
+            
             obs_info = f"L:{left:.2f} C:{center:.2f} R:{right:.2f}" if all(v is not None for v in [left, center, right]) else "N/A"
             self.reason_pub.publish(
-                String(f"FOLLOW dist={dist:.2f} err={dist-self.target_dist:+.2f} v=({lin:.2f},{ang:.2f}) obs=[{obs_info}]")
+                String(f"FOLLOW dist={dist:.2f} err={dist-self.target_dist:+.2f} v=({lin:.2f},{ang:.2f}) max={current_max:.2f} obs=[{obs_info}]")
             )
 
             self.rate.sleep()
