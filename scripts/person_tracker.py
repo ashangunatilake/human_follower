@@ -9,6 +9,8 @@ import time
 from cv_bridge import CvBridge
 from sensor_msgs.msg import Image
 from std_msgs.msg import Int32
+from geometry_msgs.msg import Point  # NEW: for bounding box center
+from std_msgs.msg import Int32MultiArray  # NEW: for bounding box
 
 
 class PersonTracker(object):
@@ -43,10 +45,14 @@ class PersonTracker(object):
         # ---------------- TRACKER ----------------
         self.tracker = None
         self.tracking = False
+        self.current_box = None  # NEW: store current tracking box
 
-        # ---------------- ROS I/O (IDENTICAL) ----------------
+        # ---------------- ROS I/O (UPDATED) ----------------
         self.center_pub = rospy.Publisher("/person/center_x", Int32, queue_size=1)
         self.debug_pub = rospy.Publisher("/person/debug_image", Image, queue_size=1)
+        
+        # NEW: Publish bounding box for gesture controller
+        self.bbox_pub = rospy.Publisher("/person/bbox", Int32MultiArray, queue_size=1)
 
         rospy.Subscriber(
             "/camera/color/image_raw",
@@ -152,6 +158,19 @@ class PersonTracker(object):
         return best_box
 
     # =========================================================
+    def publish_bbox(self, box):
+        """NEW: Publish bounding box as [x, y, w, h]"""
+        if box is not None:
+            msg = Int32MultiArray()
+            msg.data = [int(v) for v in box]
+            self.bbox_pub.publish(msg)
+        else:
+            # Publish empty array when no tracking
+            msg = Int32MultiArray()
+            msg.data = []
+            self.bbox_pub.publish(msg)
+
+    # =========================================================
     def image_cb(self, msg):
         try:
             frame = self.bridge.imgmsg_to_cv2(msg, "bgr8")
@@ -166,12 +185,16 @@ class PersonTracker(object):
 
             if ok:
                 x, y, w, h = map(int, box)
+                self.current_box = (x, y, w, h)  # NEW: store box
                 cx = x + w // 2
                 self.center_pub.publish(Int32(cx))
+                self.publish_bbox(self.current_box)  # NEW: publish bbox
                 cv2.rectangle(frame, (x,y), (x+w,y+h), (0,255,0), 2)
             else:
                 self.tracking = False
+                self.current_box = None  # NEW: clear box
                 self.center_pub.publish(Int32(-1))
+                self.publish_bbox(None)  # NEW: publish empty
 
         # ---------------- YOLO ----------------
         if (not self.tracking) or (now - self.last_detect_time > self.detect_interval):
@@ -181,7 +204,11 @@ class PersonTracker(object):
                 self.tracker = cv2.TrackerCSRT_create()
                 self.tracker.init(frame, box)
                 self.tracking = True
+                self.current_box = box  # NEW: store box
                 self.last_detect_time = now
+                self.publish_bbox(box)  # NEW: publish bbox
+            elif not self.tracking:
+                self.publish_bbox(None)  # NEW: publish empty
 
         self.debug_pub.publish(
             self.bridge.cv2_to_imgmsg(frame, "bgr8")
