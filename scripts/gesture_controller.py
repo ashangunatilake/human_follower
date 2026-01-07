@@ -4,26 +4,32 @@
 import rospy
 import cv2
 import mediapipe as mp
+import time
 
 from sensor_msgs.msg import Image
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 from cv_bridge import CvBridge
 
 
 class GestureControlNode:
-
     def __init__(self):
         rospy.init_node("gesture_control_node")
-        rospy.loginfo("Skeleton-Based Gesture Control with Debug Started")
+        rospy.loginfo("[GestureControl] Robust skeleton-based gesture controller started")
 
         self.bridge = CvBridge()
 
-        # ---------------- PARAMETERS ----------------
-        self.debounce_time = 1.5      # seconds
+        # ================= PARAMETERS =================
+        self.visibility_th = 0.6
+        self.hold_time = 0.5          # seconds hand must stay raised
+        self.debounce_time = 1.5      # seconds between commands
+
         self.last_cmd_time = 0.0
+        self.right_raise_start = None
+        self.left_raise_start = None
+
         self.follow_enabled = False
 
-        # ---------------- MediaPipe ----------------
+        # ================= MEDIAPIPE =================
         self.mp_pose = mp.solutions.pose
         self.mp_draw = mp.solutions.drawing_utils
 
@@ -35,7 +41,7 @@ class GestureControlNode:
             min_tracking_confidence=0.6
         )
 
-        # ---------------- ROS ----------------
+        # ================= ROS =================
         rospy.Subscriber(
             "/camera/color/image_raw",
             Image,
@@ -50,60 +56,117 @@ class GestureControlNode:
             latch=True
         )
 
+        self.reason_pub = rospy.Publisher(
+            "/gesture/reason",
+            String,
+            queue_size=1
+        )
+
         self.debug_pub = rospy.Publisher(
-            "/skeleton/debug_image",
+            "/gesture/debug_image",
             Image,
             queue_size=1
         )
 
-        rospy.loginfo("Right hand ↑ → START | Left hand ↑ → STOP")
+        rospy.loginfo("Gestures:")
+        rospy.loginfo("  RIGHT hand above shoulder → START following")
+        rospy.loginfo("  LEFT  hand above shoulder → STOP following")
+
         rospy.spin()
 
     # =====================================================
-    def image_cb(self, msg):
+    def visible(self, lm, idx):
+        return lm[idx].visibility > self.visibility_th
 
-        now = rospy.get_time()
+    # =====================================================
+    def image_cb(self, msg):
+        now = time.time()
+
         try:
             frame = self.bridge.imgmsg_to_cv2(msg, "bgr8")
         except Exception:
             return
 
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        result = self.pose.process(frame_rgb)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        result = self.pose.process(rgb)
 
         gesture_text = "NO GESTURE"
 
         if result.pose_landmarks:
-
             lm = result.pose_landmarks.landmark
 
-            head_y = lm[self.mp_pose.PoseLandmark.NOSE].y
-            left_wrist_y = lm[self.mp_pose.PoseLandmark.LEFT_WRIST].y
-            right_wrist_y = lm[self.mp_pose.PoseLandmark.RIGHT_WRIST].y
+            # --------- Torso gate (FULL BODY CHECK) ---------
+            torso_ok = (
+                self.visible(lm, self.mp_pose.PoseLandmark.LEFT_SHOULDER) and
+                self.visible(lm, self.mp_pose.PoseLandmark.RIGHT_SHOULDER) and
+                (
+                    self.visible(lm, self.mp_pose.PoseLandmark.LEFT_HIP) or
+                    self.visible(lm, self.mp_pose.PoseLandmark.RIGHT_HIP)
+                )
+            )
 
-            # ---------- Gesture logic ----------
-            if now - self.last_cmd_time > self.debounce_time:
+            if torso_ok:
+                # --------- Right arm consistency ---------
+                right_arm_ok = (
+                    self.visible(lm, self.mp_pose.PoseLandmark.RIGHT_SHOULDER) and
+                    self.visible(lm, self.mp_pose.PoseLandmark.RIGHT_ELBOW) and
+                    self.visible(lm, self.mp_pose.PoseLandmark.RIGHT_WRIST)
+                )
 
-                if right_wrist_y < head_y:
-                    self.follow_enabled = True
-                    gesture_text = "RIGHT HAND → START"
-                    self.cmd_pub.publish(Bool(True))
-                    self.last_cmd_time = now
+                # --------- Left arm consistency ---------
+                left_arm_ok = (
+                    self.visible(lm, self.mp_pose.PoseLandmark.LEFT_SHOULDER) and
+                    self.visible(lm, self.mp_pose.PoseLandmark.LEFT_ELBOW) and
+                    self.visible(lm, self.mp_pose.PoseLandmark.LEFT_WRIST)
+                )
 
-                elif left_wrist_y < head_y:
-                    self.follow_enabled = False
-                    gesture_text = "LEFT HAND → STOP"
-                    self.cmd_pub.publish(Bool(False))
-                    self.last_cmd_time = now
+                # --------- Joint Y positions ---------
+                rs_y = lm[self.mp_pose.PoseLandmark.RIGHT_SHOULDER].y
+                rw_y = lm[self.mp_pose.PoseLandmark.RIGHT_WRIST].y
 
-            # ---------- Draw skeleton ----------
+                ls_y = lm[self.mp_pose.PoseLandmark.LEFT_SHOULDER].y
+                lw_y = lm[self.mp_pose.PoseLandmark.LEFT_WRIST].y
+
+                # ================= RIGHT HAND → START =================
+                if right_arm_ok and rw_y < rs_y:
+                    if self.right_raise_start is None:
+                        self.right_raise_start = now
+                    elif (now - self.right_raise_start > self.hold_time and
+                          now - self.last_cmd_time > self.debounce_time):
+                        self.follow_enabled = True
+                        self.cmd_pub.publish(Bool(True))
+                        self.reason_pub.publish(String("START: right hand raised"))
+                        self.last_cmd_time = now
+                        gesture_text = "RIGHT HAND → START"
+                else:
+                    self.right_raise_start = None
+
+                # ================= LEFT HAND → STOP =================
+                if left_arm_ok and lw_y < ls_y:
+                    if self.left_raise_start is None:
+                        self.left_raise_start = now
+                    elif (now - self.left_raise_start > self.hold_time and
+                          now - self.last_cmd_time > self.debounce_time):
+                        self.follow_enabled = False
+                        self.cmd_pub.publish(Bool(False))
+                        self.reason_pub.publish(String("STOP: left hand raised"))
+                        self.last_cmd_time = now
+                        gesture_text = "LEFT HAND → STOP"
+                else:
+                    self.left_raise_start = None
+
+            else:
+                self.right_raise_start = None
+                self.left_raise_start = None
+
+            # --------- Draw skeleton ---------
             self.mp_draw.draw_landmarks(
                 frame,
                 result.pose_landmarks,
                 self.mp_pose.POSE_CONNECTIONS
             )
 
-        # ---------- Overlay status ----------
+        # --------- Overlay status ---------
         status_text = "FOLLOWING" if self.follow_enabled else "STOPPED"
         color = (0, 255, 0) if self.follow_enabled else (0, 0, 255)
 
@@ -115,12 +178,12 @@ class GestureControlNode:
                     (10, 65), cv2.FONT_HERSHEY_SIMPLEX,
                     0.7, (255, 255, 0), 2)
 
-        # ---------- Publish debug image ----------
         self.debug_pub.publish(
             self.bridge.cv2_to_imgmsg(frame, "bgr8")
         )
 
 
+# =====================================================
 if __name__ == "__main__":
     try:
         GestureControlNode()
