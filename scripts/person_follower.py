@@ -69,8 +69,8 @@ class PersonFollower:
         self.max_ang = 0.6
 
         # ---- DYNAMIC SPEED PARAMETERS ----
-        self.max_lin_base = 0.28      # Base maximum speed (close range)
-        self.max_lin_far = 0.50       # Higher speed when far (NOTABLE increase)
+        self.max_lin_base = 0.20
+        self.max_lin_far = 0.35       # Higher speed when far (NOTABLE increase)
         self.speed_transition_near = 1.2   # Distance where speed starts increasing
         self.speed_transition_far = 2.5    # Distance where max speed is reached
         
@@ -85,9 +85,9 @@ class PersonFollower:
         self.obstacle_clear = 0.90
 
         # ---- SMOOTHING & CONTINUITY ----
-        self.alpha_lin = 0.80
+        self.alpha_lin = 0.85
         self.alpha_ang = 0.70
-        self.max_lin_acc = 0.040
+        self.max_lin_acc = 0.025
         self.max_ang_acc = 0.10
 
         # NEW: Temporal filtering for distance measurements
